@@ -22,6 +22,15 @@ namespace GitTfs.Core
         private bool isTfsAuthenticated;
         public RemoteInfo RemoteInfo { get; private set; }
 
+        // Changeset on the *child* branch that created it (the target of the branch op).
+        private int? branchCreationChangesetId;
+
+        public void SetBranchCreationChangeset(int? changesetId)
+        {
+            Trace.WriteLine($"Set branch creation changeset to C{changesetId}");
+            branchCreationChangesetId = changesetId;
+        }
+
         public GitTfsRemote(RemoteInfo info, IGitRepository repository, RemoteOptions remoteOptions, Globals globals,
             ITfsHelper tfsHelper, ConfigProperties properties)
         {
@@ -45,6 +54,55 @@ namespace GitTfs.Core
             Autotag = info.Autotag;
 
             IsSubtree = CheckSubtree();
+        }
+
+        /// <summary>
+        /// Populate branchCreationChangesetId (if unknown) by scanning early history of this child path
+        /// and finding a changeset that includes a Branch change targeting this path.
+        /// Chooses the *latest* such changeset as the surviving incarnation.
+        /// </summary>
+        private void EnsureBranchCreationChangesetId()
+        {
+            if (branchCreationChangesetId.HasValue || string.IsNullOrEmpty(TfsRepositoryPath))
+                return;
+
+            // Pull a bounded slice of history to find branch-creation(s).
+            // We go newest->oldest to stop early once we find a candidate.
+            var early = Tfs.GetChangesets(TfsRepositoryPath, /*from*/ 1, this, /*to*/ -1, /*byLots*/ true)
+                           .OrderByDescending(c => c.Summary.ChangesetId)
+                           .Take(250) // conservative cap; adjust if you like
+                           .ToList();
+
+            foreach (var c in early)
+            {
+                var cs = Tfs.GetChangeset(c.Summary.ChangesetId);
+                if (cs?.Changes == null) continue;
+
+                // Look for a Branch change that targets THIS child path.
+                var targetsChild = cs.Changes.Any(ch =>
+                    ch.ChangeType.HasFlag(ChangeType.Branch) &&
+                    PathMatchesChild(ch.Item?.ServerItem));
+
+                if (targetsChild)
+                {
+                    SetBranchCreationChangeset(c.Summary.ChangesetId);
+                    return;
+                }
+            }
+        }
+
+        // Normalize and compare a TFVC server item path to this remote's child path.
+        private bool PathMatchesChild(string serverItem)
+        {
+            if (string.IsNullOrEmpty(serverItem) || string.IsNullOrEmpty(TfsRepositoryPath))
+                return false;
+
+            // Folder semantics: consider a match if the item equals the child or is inside it.
+            var child = TfsRepositoryPath.EndsWith("/") ? TfsRepositoryPath : TfsRepositoryPath + "/";
+            var item  = serverItem.EndsWith("/") ? serverItem : serverItem + "/";
+
+            return item.StartsWith(child, StringComparison.InvariantCultureIgnoreCase) ||
+                   serverItem.Equals(TfsRepositoryPath, StringComparison.InvariantCultureIgnoreCase);
         }
 
         private bool IsGitIgnoreSupportEnabled()
@@ -713,6 +771,12 @@ namespace GitTfs.Core
         {
             int lowerBoundChangesetId;
 
+            // NEW BEHAVIOR (non-breaking):
+            // Attempt to detect the child-side branch creation changeset (surviving incarnation).
+            // If found, we will prefer it as the starting point. If not found, we fall back to
+            // the original lower-bound logic unchanged.
+            EnsureBranchCreationChangesetId();
+
             // If we're starting at the Root side of a branch commit (e.g. C1), but there are
             // invalid commits between C1 and the actual branch side of the commit operation
             // (e.g. a Folder with the branch name was created [C2] and then deleted [C3],
@@ -720,15 +784,25 @@ namespace GitTfs.Core
             // only the folder creation and deletion operations due to the lowerBound being
             // detected as the root-side of the commit +1 (C1+1=C2) instead of referencing
             // the branch-side of the branching operation [C4].
-            if (_properties.InitialChangeset.HasValue || firstChangesetId.HasValue)
+            if (branchCreationChangesetId.HasValue)
             {
-                var firstChangesetInBranch = Math.Max(_properties.InitialChangeset ?? int.MinValue, firstChangesetId ?? int.MinValue);
+                // Prefer the actual child creation changeset to avoid C2/C3 "folder noise"
+                lowerBoundChangesetId = Math.Max(MaxChangesetId + 1, branchCreationChangesetId.Value);
+            }
+            else if (_properties.InitialChangeset.HasValue || firstChangesetId.HasValue)
+            {
+                var firstChangesetInBranch = Math.Max(_properties.InitialChangeset ?? int.MinValue,
+                                                      firstChangesetId ?? int.MinValue);
                 lowerBoundChangesetId = Math.Max(MaxChangesetId + 1, firstChangesetInBranch);
             }
             else
+            {
                 lowerBoundChangesetId = MaxChangesetId + 1;
+            }
+
             Trace.WriteLine(RemoteRef + ": Getting changesets from " + lowerBoundChangesetId +
                 " to " + lastVersion + " ...", "info");
+
             if (!IsSubtreeOwner)
                 return Tfs.GetChangesets(TfsRepositoryPath, lowerBoundChangesetId, this, lastVersion, byLots);
 
@@ -736,6 +810,7 @@ namespace GitTfs.Core
                 .SelectMany(x => Tfs.GetChangesets(x.TfsRepositoryPath, lowerBoundChangesetId, x, lastVersion, byLots))
                 .OrderBy(x => x.Summary.ChangesetId);
         }
+
 
         public ITfsChangeset GetChangeset(int changesetId) => Tfs.GetChangeset(changesetId, this);
 
